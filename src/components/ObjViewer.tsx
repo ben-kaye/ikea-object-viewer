@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import * as THREE from 'three'
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import type { Entry } from '../data/types'
 import { listObjFiles, objPath } from '../data/paths'
 import { partColor } from '../data/rle'
+import { buildAdjacency, computeOffsets, computePlaceSteps, easeInOutCubic } from '../data/assembly'
 
 interface PartRecord {
   object: THREE.Object3D
@@ -14,6 +15,27 @@ interface PartRecord {
   // Sampled surface points (same frame as anchor) used to find the silhouette
   // point nearest the label so the leader line touches the part's outline.
   samples: THREE.Vector3[]
+  // Assembly-animation state. `assembledPos` is the object's natural transform
+  // (≈origin, since geometry is baked in a shared frame); `offset` is where the
+  // part starts before it flies in; `placeStep` is the step it snaps in at.
+  assembledPos: THREE.Vector3
+  offset: THREE.Vector3
+  placeStep: number
+}
+
+// Imperative API the timeline UI drives the live scene through.
+export interface ObjViewerHandle {
+  setProgress: (t: number) => void
+  play: () => void
+  pause: () => void
+  getNumSteps: () => number
+}
+
+interface ObjViewerProps {
+  entry: Entry
+  // Emitted (throttled) as auto-play advances so the slider can track it; the
+  // second arg is true when playback reaches the end.
+  onProgressChange?: (t: number, ended: boolean) => void
 }
 
 const cssColor = (i: number) => {
@@ -21,7 +43,10 @@ const cssColor = (i: number) => {
   return `rgb(${r}, ${g}, ${b})`
 }
 
-export function ObjViewer({ entry }: { entry: Entry }) {
+export const ObjViewer = forwardRef<ObjViewerHandle, ObjViewerProps>(function ObjViewer(
+  { entry, onProgressChange },
+  ref,
+) {
   const [files, setFiles] = useState<string[]>([])
   const [focused, setFocused] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -36,10 +61,35 @@ export function ObjViewer({ entry }: { entry: Entry }) {
   const focusedRef = useRef<number | null>(null)
   const applyFocusRef = useRef<((f: number | null) => void) | null>(null)
 
+  // Assembly-animation state, held in refs so scrubbing/playing never rebuilds
+  // the scene. progress is in [0, numSteps]; default = fully assembled.
+  const numSteps = entry.steps.length
+  const progressRef = useRef<number>(numSteps)
+  const playingRef = useRef<boolean>(false)
+  const onProgressChangeRef = useRef(onProgressChange)
+  onProgressChangeRef.current = onProgressChange
+
+  useImperativeHandle(ref, () => ({
+    setProgress: (t: number) => {
+      progressRef.current = Math.min(Math.max(t, 0), numSteps)
+    },
+    play: () => {
+      // Replay from the start once the sequence has finished.
+      if (progressRef.current >= numSteps) progressRef.current = 0
+      playingRef.current = true
+    },
+    pause: () => {
+      playingRef.current = false
+    },
+    getNumSteps: () => numSteps,
+  }), [numSteps])
+
   useEffect(() => {
     setFocused(null)
+    progressRef.current = numSteps
+    playingRef.current = false
     listObjFiles(entry).then(setFiles)
-  }, [entry])
+  }, [entry, numSteps])
 
   // Build the scene once per entry. All parts are always loaded; focus and
   // hover are applied afterwards by separate effects / the render loop.
@@ -84,6 +134,9 @@ export function ObjViewer({ entry }: { entry: Entry }) {
 
     const parts: PartRecord[] = []
     partsRef.current = parts
+
+    const placeSteps = computePlaceSteps(entry)
+    const adjacency = buildAdjacency(entry)
 
     let frame = 0
     let disposed = false
@@ -133,6 +186,27 @@ export function ObjViewer({ entry }: { entry: Entry }) {
       recomputeAnchors()
     }
 
+
+    // Position every part for a given progress t ∈ [0, numSteps]. A part with
+    // placeStep p animates over the window (p, p+1]: at or before p it is hidden,
+    // during it lerps offset→assembled with easing, after it stays assembled.
+    // The boundary is `<= 0` (not `< 0`) so that at a resting keyframe progress=p
+    // the part is fully absent rather than sitting visible at its exploded start
+    // — e.g. at keyframe "step 1" the parts that fly in during step 2 stay hidden.
+    const applyProgress = (t: number) => {
+      for (const part of parts) {
+        if (!part) continue
+        const raw = t - part.placeStep
+        if (raw <= 0) {
+          part.object.visible = false
+          continue
+        }
+        part.object.visible = true
+        const eased = easeInOutCubic(Math.min(raw, 1))
+        part.object.position.lerpVectors(part.offset, part.assembledPos, eased)
+      }
+    }
+
     files.forEach((file) => {
       const idx = files.indexOf(file)
       loader.load(
@@ -155,10 +229,19 @@ export function ObjViewer({ entry }: { entry: Entry }) {
             }
           })
           group.add(obj)
-          parts[idx] = { object: obj, materials, anchor: new THREE.Vector3(), samples: [] }
+          parts[idx] = {
+            object: obj,
+            materials,
+            anchor: new THREE.Vector3(),
+            samples: [],
+            assembledPos: obj.position.clone(),
+            offset: new THREE.Vector3(),
+            placeStep: placeSteps[idx] ?? 0,
+          }
           loaded += 1
           if (loaded === files.length) {
             fitCamera()
+            computeOffsets(parts, adjacency, group, entry)
             applyFocus(focusedRef.current)
           }
         },
@@ -241,6 +324,13 @@ export function ObjViewer({ entry }: { entry: Entry }) {
       const idx = hoveredRef.current
       const part = idx !== null ? parts[idx] : null
       if (!label || !line) return
+      // Hide the label while the assembly is mid-animation — anchors are stored
+      // at assembled positions and parts may be in flight or hidden.
+      if (playingRef.current || (idx !== null && part && !part.object.visible)) {
+        label.style.display = 'none'
+        line.style.display = 'none'
+        return
+      }
       if (idx === null || !part) {
         label.style.display = 'none'
         line.style.display = 'none'
@@ -296,8 +386,30 @@ export function ObjViewer({ entry }: { entry: Entry }) {
       line.setAttribute('stroke', color)
     }
 
+    // Auto-play advances progress at a frame-rate-independent rate.
+    const clock = new THREE.Clock()
+    const SPEED = 0.6 // steps per second
+    let lastEmit = -1
+
     const animate = () => {
       frame = requestAnimationFrame(animate)
+      const dt = clock.getDelta()
+      let ended = false
+      if (playingRef.current) {
+        progressRef.current = Math.min(progressRef.current + dt * SPEED, numSteps)
+        if (progressRef.current >= numSteps) {
+          playingRef.current = false
+          ended = true
+        }
+      }
+      applyProgress(progressRef.current)
+      // Emit progress to the parent (throttled to ~20Hz, or whenever playback
+      // ends) so the slider tracks auto-play without a per-frame React render.
+      const now = clock.elapsedTime
+      if (ended || (playingRef.current && now - lastEmit > 0.05)) {
+        lastEmit = now
+        onProgressChangeRef.current?.(progressRef.current, ended)
+      }
       controls.update()
       updateLabel()
       renderer.render(scene, camera)
@@ -356,4 +468,4 @@ export function ObjViewer({ entry }: { entry: Entry }) {
       </div>
     </div>
   )
-}
+})

@@ -4,7 +4,7 @@ import { pdfPath } from '../data/paths'
 import { JsonTree } from './JsonTree'
 import { StepCard } from './StepCard'
 import { PdfViewer } from './PdfViewer'
-import { ObjViewer } from './ObjViewer'
+import { AssemblyView } from './AssemblyView'
 
 type Tab = 'overview' | 'steps' | 'pdf'
 
@@ -49,7 +49,7 @@ export function EntryDetail({ entry }: { entry: Entry }) {
           <div className="overview">
             <div className="overview-3d">
               <h2 className="section-label">Assembly</h2>
-              <ObjViewer entry={entry} />
+              <AssemblyView entry={entry} />
             </div>
             <dl className="facts">
               <dt>Category</dt><dd>{entry.category}</dd>
