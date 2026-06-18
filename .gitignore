@@ -1,0 +1,26 @@
+ikea-manual-dataset/
+
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# TypeScript
+tsconfig.tsbuildinfo
+
+# OS files
+.DS_Store
+
+# Logs
+*.log
+npm-debug.log*
+
+# Editor
+.vscode/
+.idea/
+
+# Environment
+.env
+.env.local
+.env.*.local
